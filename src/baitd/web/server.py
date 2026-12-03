@@ -39,6 +39,7 @@ from ..live import store as live_store
 from ..live.session import LiveManager
 from ..models import Profile, Script, UserError, first_sentence
 from ..pipeline import STEPS, check_output_dir
+from .translate import translator
 
 log = logging.getLogger(__name__)
 
@@ -112,6 +113,19 @@ def _masked_settings() -> dict:
 
 def _load_i18n() -> dict[str, dict[str, str]]:
     return {lang: json.loads((I18N_DIR / f"{lang}.json").read_text(encoding="utf-8")) for lang in UI_LANGS}
+
+
+def _message_fields(data, keys: tuple[str, ...]):
+    """(dict, key) of every non-empty text under one of `keys`, at any depth of a JSON answer."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in keys and isinstance(value, str) and value:
+                yield data, key
+            else:
+                yield from _message_fields(value, keys)
+    elif isinstance(data, list):
+        for value in data:
+            yield from _message_fields(value, keys)
 
 
 def _cache_gb(value) -> float:
@@ -352,6 +366,7 @@ def create_app(queue: JobQueue, shutdown: Callable[[], None] | None = None,
     app.json.ensure_ascii = False
     app.json.sort_keys = False
     i18n = _load_i18n()
+    english = translator(i18n["es"], i18n["en"])
     voice_cache: dict[tuple[str, str], list[dict]] = {}
     voice_lock = threading.Lock()
 
@@ -385,6 +400,21 @@ def create_app(queue: JobQueue, shutdown: Callable[[], None] | None = None,
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
             "media-src 'self'; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
             "base-uri 'none'; form-action 'none'")
+        return resp
+
+    @app.after_request
+    def localize(resp):
+        """Messages are written (and saved) in Spanish; an English interface gets them in English."""
+        if not resp.is_json or resp.direct_passthrough:  # passthrough: a file, as the i18n ones
+            return resp
+        # "text" elsewhere is the user's own content (scripts, transcripts)
+        keys = ("error", "text") if request.path.startswith("/api/live/") else ("error",)
+        data = resp.get_json()
+        fields = list(_message_fields(data, keys))
+        if fields and config.load_settings().get("ui_lang") == "en":
+            for holder, key in fields:
+                holder[key] = english(holder[key])
+            resp.set_data(app.json.dumps(data))
         return resp
 
     # --- errors: always {"error": "cause → fix"} ---
